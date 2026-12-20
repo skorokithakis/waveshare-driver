@@ -38,6 +38,9 @@ void loop()
     // The WiFi connection recovery
     Wifi__loop();
 
+    // The gateway connectivity monitoring
+    GatewayPing__loop();
+
     // The server state observation
     Srvr__loop();
 }

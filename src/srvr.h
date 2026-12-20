@@ -17,6 +17,7 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <esp_system.h>
+#include "ping/ping_sock.h"
 
 #include "buff.h" // POST request data accumulator
 #include "epd.h"  // e-Paper driver
@@ -45,6 +46,31 @@ unsigned long wifiOutageStartedAt = 0;
 unsigned long wifiLastRetryAt = 0;
 unsigned long wifiLastSignalLogAt = 0;
 
+/* Gateway ping monitoring -----------------------------------------------------*/
+const unsigned long GATEWAY_PING_INTERVAL_MS = 60000UL;
+const uint32_t GATEWAY_PING_TIMEOUT_MS = 1000UL;
+const uint8_t GATEWAY_RECONNECT_MISSES = 3;
+const uint8_t GATEWAY_RESTART_MISSES = 5;
+
+portMUX_TYPE gatewayPingMux = portMUX_INITIALIZER_UNLOCKED;
+esp_ping_handle_t gatewayPingHandle = NULL;
+IPAddress gatewayPingTarget;
+unsigned long gatewayPingLastStartedAt = 0;
+bool gatewayPingDone = false;
+uint32_t gatewayPingRequests = 0;
+uint32_t gatewayPingReplies = 0;
+uint32_t gatewayPingLastReplyMs = 0;
+uint32_t wifiEventGeneration = 0;
+uint32_t gatewayPingGenerationAtStart = 0;
+uint8_t gatewayMissedReplies = 0;
+
+void Wifi__onEvent(arduino_event_id_t event) {
+    (void)event;
+    portENTER_CRITICAL(&gatewayPingMux);
+    wifiEventGeneration++;
+    portEXIT_CRITICAL(&gatewayPingMux);
+}
+
 /* Server initialization -------------------------------------------------------*/
 void Srvr__setup() {
     // WiFiManager needs an initialised station to read stored credentials.
@@ -52,6 +78,9 @@ void Srvr__setup() {
     // The ESP32 core defaults to modem sleep; disable it before any station
     // connection path so every association uses WIFI_PS_NONE.
     WiFi.setSleep(false);
+    // Mark in-flight gateway probes interrupted by station disconnect or IP loss.
+    WiFi.onEvent(Wifi__onEvent, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    WiFi.onEvent(Wifi__onEvent, ARDUINO_EVENT_WIFI_STA_LOST_IP);
     bool hasSavedCredentials = wifiManager.getWiFiIsSaved();
 
     // The outage recovery uses ESP.restart(), which reports ESP_RST_SW. Skip the
@@ -145,6 +174,134 @@ void Wifi__loop() {
         wifiLastRetryAt = now;
         Serial.println("Retrying WiFi connection");
         WiFi.reconnect();
+    }
+}
+
+/* Gateway ping monitoring -----------------------------------------------------*/
+void GatewayPing__onSuccess(esp_ping_handle_t handle, void *args) {
+    uint32_t elapsedMs = 0;
+    esp_ping_get_profile(handle, ESP_PING_PROF_TIMEGAP, &elapsedMs, sizeof(elapsedMs));
+    portENTER_CRITICAL(&gatewayPingMux);
+    gatewayPingLastReplyMs = elapsedMs;
+    portEXIT_CRITICAL(&gatewayPingMux);
+}
+
+void GatewayPing__onEnd(esp_ping_handle_t handle, void *args) {
+    uint32_t requests = 0;
+    uint32_t replies = 0;
+    esp_ping_get_profile(handle, ESP_PING_PROF_REQUEST, &requests, sizeof(requests));
+    esp_ping_get_profile(handle, ESP_PING_PROF_REPLY, &replies, sizeof(replies));
+    portENTER_CRITICAL(&gatewayPingMux);
+    gatewayPingRequests = requests;
+    gatewayPingReplies = replies;
+    gatewayPingDone = true;
+    portEXIT_CRITICAL(&gatewayPingMux);
+}
+
+void GatewayPing__loop() {
+    unsigned long now = millis();
+
+    if (gatewayPingHandle != NULL) {
+        bool done;
+        uint32_t requests;
+        uint32_t replies;
+        uint32_t replyMs;
+        uint32_t generationNow;
+        portENTER_CRITICAL(&gatewayPingMux);
+        done = gatewayPingDone;
+        requests = gatewayPingRequests;
+        replies = gatewayPingReplies;
+        replyMs = gatewayPingLastReplyMs;
+        generationNow = wifiEventGeneration;
+        portEXIT_CRITICAL(&gatewayPingMux);
+        if (!done) {
+            return;
+        }
+        bool connectedNow = WiFi.isConnected();
+
+        esp_ping_delete_session(gatewayPingHandle);
+        gatewayPingHandle = NULL;
+
+        if (generationNow != gatewayPingGenerationAtStart || !connectedNow) {
+            Serial.printf("Gateway ping %s: skipped (WiFi interrupted)\n",
+                          gatewayPingTarget.toString().c_str());
+        } else if (replies > 0) {
+            Serial.printf("Gateway ping %s: %u/%u replies, last %u ms\n",
+                          gatewayPingTarget.toString().c_str(),
+                          (unsigned)replies, (unsigned)requests, (unsigned)replyMs);
+            gatewayMissedReplies = 0;
+        } else {
+            Serial.printf("Gateway ping %s: 0/%u replies (timeout)\n",
+                          gatewayPingTarget.toString().c_str(), (unsigned)requests);
+            if (requests > 0) {
+                gatewayMissedReplies++;
+                Serial.printf("Gateway missed reply: %u/%u\n",
+                              (unsigned)gatewayMissedReplies,
+                              (unsigned)GATEWAY_RESTART_MISSES);
+                if (gatewayMissedReplies >= GATEWAY_RESTART_MISSES) {
+                    Serial.println("Gateway unreachable for five checks, restarting");
+                    Serial.flush();
+                    ESP.restart();
+                } else if (gatewayMissedReplies == GATEWAY_RECONNECT_MISSES) {
+                    Serial.println("Gateway unreachable for three checks, reconnecting WiFi");
+                    WiFi.reconnect();
+                }
+            }
+        }
+        return;
+    }
+
+    if (!WiFi.isConnected()) {
+        return;
+    }
+
+    if ((now - gatewayPingLastStartedAt) < GATEWAY_PING_INTERVAL_MS) {
+        return;
+    }
+    gatewayPingLastStartedAt = now;
+
+    IPAddress gateway = WiFi.gatewayIP();
+    if ((uint32_t)gateway == 0) {
+        Serial.println("Gateway unavailable, skipping ping");
+        return;
+    }
+
+    esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
+    config.count = 1;
+    config.timeout_ms = GATEWAY_PING_TIMEOUT_MS;
+    config.target_addr.type = IPADDR_TYPE_V4;
+    config.target_addr.u_addr.ip4.addr = (uint32_t)gateway;
+
+    esp_ping_callbacks_t callbacks = {};
+    callbacks.on_ping_success = GatewayPing__onSuccess;
+    callbacks.on_ping_end = GatewayPing__onEnd;
+
+    portENTER_CRITICAL(&gatewayPingMux);
+    gatewayPingDone = false;
+    gatewayPingRequests = 0;
+    gatewayPingReplies = 0;
+    gatewayPingLastReplyMs = 0;
+    gatewayPingGenerationAtStart = wifiEventGeneration;
+    portEXIT_CRITICAL(&gatewayPingMux);
+
+    if (!WiFi.isConnected()) {
+        return;
+    }
+
+    esp_ping_handle_t handle = NULL;
+    esp_err_t err = esp_ping_new_session(&config, &callbacks, &handle);
+    if (err != ESP_OK) {
+        Serial.printf("Gateway ping session failed: %d\n", (int)err);
+        return;
+    }
+
+    gatewayPingTarget = gateway;
+    gatewayPingHandle = handle;
+    err = esp_ping_start(handle);
+    if (err != ESP_OK) {
+        Serial.printf("Gateway ping start failed: %d\n", (int)err);
+        esp_ping_delete_session(handle);
+        gatewayPingHandle = NULL;
     }
 }
 

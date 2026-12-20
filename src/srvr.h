@@ -611,12 +611,12 @@ bool Srvr__handleFrame(WiFiClient& client) {
     Serial.printf("\r\nFrame transfer: %lu ms (%u bytes)\n",
                   transferMs, (unsigned)FRAME_BYTE_COUNT);
 
+    Srvr__sendFrameResponse(client, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 8\r\n\r\nFRAME_OK");
+
     unsigned long refreshStartedAt = millis();
     EPD_dispMass[EPD_dispIndex].show();
     unsigned long refreshMs = millis() - refreshStartedAt;
     Serial.printf("Frame refresh: %lu ms\n", refreshMs);
-
-    Srvr__sendFrameResponse(client, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 8\r\n\r\nFRAME_OK");
     return true;
 }
 

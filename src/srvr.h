@@ -17,6 +17,7 @@
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <esp_system.h>
+#include <strings.h>
 #include "ping/ping_sock.h"
 
 #include "buff.h" // POST request data accumulator
@@ -35,6 +36,12 @@ IPAddress myIP;        // IP address in your local wifi net
 bool isIndexPage = true; // true : GET  request, client needs 'index' page;
 // false: POST request, server sends empty page.
 
+// A raw frame owns the panel until a browser EPD command starts a new upload.
+bool frameDisplayActive = false;
+// Browser uploads own the panel from EPD init until SHOW or inactivity timeout.
+bool browserUploadActive = false;
+unsigned long browserUploadLastActivityAt = 0;
+
 /* WiFi recovery ---------------------------------------------------------------*/
 const unsigned long WIFI_RETRY_INTERVAL_MS = 30000UL;
 const unsigned long WIFI_RESTART_TIMEOUT_MS = 300000UL;
@@ -45,6 +52,15 @@ bool wifiOutageActive = false;
 unsigned long wifiOutageStartedAt = 0;
 unsigned long wifiLastRetryAt = 0;
 unsigned long wifiLastSignalLogAt = 0;
+
+/* Frame upload ---------------------------------------------------------------*/
+// The 7.5 inch three-colour panel is 640x384, two 4-bit pixels per controller byte.
+const size_t FRAME_BYTE_COUNT = 640 * 384 / 2;
+const int FRAME_DISPLAY_INDEX = 20;
+const unsigned long FRAME_STALL_TIMEOUT_MS = 5000UL;
+const size_t FRAME_READ_BLOCK_SIZE = 512;
+const size_t FRAME_MAX_HEADER_LINES = 32;
+const unsigned long BROWSER_UPLOAD_INACTIVITY_TIMEOUT_MS = 30000UL;
 
 /* Gateway ping monitoring -----------------------------------------------------*/
 const unsigned long GATEWAY_PING_INTERVAL_MS = 60000UL;
@@ -345,12 +361,269 @@ bool Srvr__file(WiFiClient client, int fileIndex, char *fileName) {
     return true;
 }
 
+bool Srvr__readLine(WiFiClient& client, char* line, size_t capacity, unsigned long stallTimeoutMs) {
+    size_t length = 0;
+    unsigned long lastByteAt = millis();
+    while (true) {
+        if (!client.available()) {
+            if (!client.connected()) {
+                return false;
+            }
+            if ((millis() - lastByteAt) >= stallTimeoutMs) {
+                return false;
+            }
+            delay(1);
+            continue;
+        }
+        int value = client.read();
+        if (value < 0) {
+            delay(1);
+            continue;
+        }
+        lastByteAt = millis();
+        if (value == '\0') {
+            return false;
+        }
+        if (value == '\n') {
+            if ((length > 0) && (line[length - 1] == '\r')) {
+                length--;
+            }
+            line[length] = '\0';
+            return true;
+        }
+        if ((length + 1) >= capacity) {
+            return false;
+        }
+        line[length++] = (char)value;
+    }
+}
+
+void Srvr__sendFrameResponse(WiFiClient& client, const char* response) {
+    client.print(response);
+    delay(1);
+    client.stop();
+}
+
+bool Srvr__isHeaderNameChar(char value) {
+    if ((value >= 'a') && (value <= 'z')) {
+        return true;
+    }
+    if ((value >= 'A') && (value <= 'Z')) {
+        return true;
+    }
+    if ((value >= '0') && (value <= '9')) {
+        return true;
+    }
+    switch (value) {
+    case '!': case '#': case '$': case '%': case '&': case '\'':
+    case '*': case '+': case '-': case '.': case '^': case '_':
+    case '`': case '|': case '~':
+        return true;
+    }
+    return false;
+}
+
+bool Srvr__browserUploadIsActive(unsigned long now) {
+    if (!browserUploadActive) {
+        return false;
+    }
+    if ((now - browserUploadLastActivityAt) >= BROWSER_UPLOAD_INACTIVITY_TIMEOUT_MS) {
+        browserUploadActive = false;
+        return false;
+    }
+    return true;
+}
+
+void Srvr__markBrowserActivity() {
+    if (browserUploadActive) {
+        browserUploadLastActivityAt = millis();
+    }
+}
+
+bool Srvr__readFrameBody(WiFiClient& client, bool writeToPanel, size_t& received) {
+    unsigned long lastDataAt = millis();
+    received = 0;
+    uint8_t block[FRAME_READ_BLOCK_SIZE];
+
+    while (received < FRAME_BYTE_COUNT) {
+        if (!client.available()) {
+            if (!client.connected()) {
+                break;
+            }
+            if ((millis() - lastDataAt) >= FRAME_STALL_TIMEOUT_MS) {
+                break;
+            }
+            delay(1);
+            continue;
+        }
+
+        size_t remaining = FRAME_BYTE_COUNT - received;
+        size_t toRead = (size_t)client.available();
+        if (toRead > remaining) {
+            toRead = remaining;
+        }
+        if (toRead > sizeof(block)) {
+            toRead = sizeof(block);
+        }
+        int count = client.read(block, toRead);
+        if (count <= 0) {
+            delay(1);
+            continue;
+        }
+        lastDataAt = millis();
+        if (writeToPanel) {
+            for (int i = 0; i < count; i++) {
+                EPD_SendData(block[i]);
+            }
+        }
+        received += (size_t)count;
+    }
+    return received == FRAME_BYTE_COUNT;
+}
+
+/* Streams a full frame into panel RAM, refreshing only after the last byte ---*/
+bool Srvr__handleFrame(WiFiClient& client) {
+    char line[128];
+
+    // The request handler was entered after matching "POST /frame", so only the
+    // HTTP version rests on the request line.
+    if (!Srvr__readLine(client, line, sizeof(line), FRAME_STALL_TIMEOUT_MS)
+            || ((strcmp(line, " HTTP/1.0") != 0) && (strcmp(line, " HTTP/1.1") != 0))) {
+        Srvr__sendFrameResponse(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        return true;
+    }
+
+    bool headersComplete = false;
+    bool headersValid = true;
+    bool contentLengthSeen = false;
+    unsigned long contentLength = 0;
+
+    for (size_t headerLine = 0; headerLine <= FRAME_MAX_HEADER_LINES; headerLine++) {
+        if (!Srvr__readLine(client, line, sizeof(line), FRAME_STALL_TIMEOUT_MS)) {
+            headersValid = false;
+            break;
+        }
+        if (line[0] == '\0') {
+            headersComplete = true;
+            break;
+        }
+        if (headerLine == FRAME_MAX_HEADER_LINES) {
+            headersValid = false;
+            break;
+        }
+
+        char* colon = strchr(line, ':');
+        if ((colon == NULL) || (colon == line)) {
+            headersValid = false;
+            break;
+        }
+        for (char* nameChar = line; nameChar < colon; nameChar++) {
+            if (!Srvr__isHeaderNameChar(*nameChar)) {
+                headersValid = false;
+                break;
+            }
+        }
+        if (!headersValid) {
+            break;
+        }
+        for (char* valueChar = colon + 1; *valueChar != '\0'; valueChar++) {
+            unsigned char value = (unsigned char)*valueChar;
+            if (((value < 0x20) && (value != '\t')) || (value == 0x7F)) {
+                headersValid = false;
+                break;
+            }
+        }
+        if (!headersValid) {
+            break;
+        }
+
+        size_t nameLength = (size_t)(colon - line);
+        if ((nameLength == 14) && (strncasecmp(line, "Content-Length", 14) == 0)) {
+            if (contentLengthSeen) {
+                headersValid = false;
+                break;
+            }
+            const char* value = colon + 1;
+            while ((*value == ' ') || (*value == '\t')) {
+                value++;
+            }
+            if ((*value < '0') || (*value > '9')) {
+                headersValid = false;
+                break;
+            }
+            char* end = NULL;
+            unsigned long parsed = strtoul(value, &end, 10);
+            while ((*end == ' ') || (*end == '\t')) {
+                end++;
+            }
+            if (*end != '\0') {
+                headersValid = false;
+                break;
+            }
+            contentLengthSeen = true;
+            contentLength = parsed;
+        } else if ((nameLength == 17) && (strncasecmp(line, "Transfer-Encoding", 17) == 0)) {
+            headersValid = false;
+            break;
+        }
+    }
+
+    if (!headersValid || !headersComplete) {
+        Srvr__sendFrameResponse(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        return true;
+    }
+    if (!contentLengthSeen) {
+        Srvr__sendFrameResponse(client, "HTTP/1.1 411 Length Required\r\nConnection: close\r\n\r\n");
+        return true;
+    }
+    if (contentLength != FRAME_BYTE_COUNT) {
+        Srvr__sendFrameResponse(client,
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n"
+            "Content-Length: 29\r\n\r\nContent-Length must be 122880");
+        return true;
+    }
+    if (Srvr__browserUploadIsActive(millis())) {
+        size_t received = 0;
+        if (!Srvr__readFrameBody(client, false, received)) {
+            Serial.printf("\r\nFrame conflict aborted after %u bytes\n", (unsigned)received);
+            Srvr__sendFrameResponse(client, "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\nFrame transfer incomplete\r\n");
+            return true;
+        }
+        Srvr__sendFrameResponse(client,
+            "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain\r\nConnection: close\r\n"
+            "Content-Length: 24\r\n\r\nBrowser upload is active");
+        return true;
+    }
+
+    browserUploadActive = false;
+    frameDisplayActive = true;
+    EPD_dispIndex = FRAME_DISPLAY_INDEX;
+    EPD_dispInit();
+
+    unsigned long transferStartedAt = millis();
+    size_t received = 0;
+    if (!Srvr__readFrameBody(client, true, received)) {
+        Serial.printf("\r\nFrame aborted after %u bytes\n", (unsigned)received);
+        Srvr__sendFrameResponse(client, "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\nFrame transfer incomplete\r\n");
+        return true;
+    }
+    unsigned long transferMs = millis() - transferStartedAt;
+    Serial.printf("\r\nFrame transfer: %lu ms (%u bytes)\n",
+                  transferMs, (unsigned)FRAME_BYTE_COUNT);
+
+    unsigned long refreshStartedAt = millis();
+    EPD_dispMass[EPD_dispIndex].show();
+    unsigned long refreshMs = millis() - refreshStartedAt;
+    Serial.printf("Frame refresh: %lu ms\n", refreshMs);
+
+    Srvr__sendFrameResponse(client, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 8\r\n\r\nFRAME_OK");
+    return true;
+}
+
 /* The server state observation loop -------------------------------------------*/
 bool Srvr__loop() {
     // Looking for a client trying to connect to the server
     WiFiClient client = server.available();
-    int16_t label = 0;
-    int16_t fale = 1000;
 
     // Exit if there is no any clients
     if (!client) {
@@ -361,15 +634,14 @@ bool Srvr__loop() {
     Serial.print("<<<");
 
     // Waiting the client is ready to send data
+    unsigned long firstByteStartedAt = millis();
     while (!client.available()) {
-        delay(1);
-        label++;
-        if (label > fale) {
-            label = fale + 1;
-            if (!server.available()) {
-                return false;
-            }
+        if (!client.connected()
+                || ((millis() - firstByteStartedAt) >= FRAME_STALL_TIMEOUT_MS)) {
+            client.stop();
+            return false;
         }
+        delay(1);
     }
 
     // Set buffer's index to zero
@@ -377,9 +649,24 @@ bool Srvr__loop() {
     Buff__bufInd = 0;
 
     // While the stream of 'client' has some data do...
-    while (client.available()) {
+    unsigned long lastClientByteAt = millis();
+    while (true) {
+        if (!client.available()) {
+            // Keep waiting when a fragmented request line could still become
+            // "POST /frame", so early TCP segments are not mistaken for a
+            // complete request.
+            bool partialFramePrefix = (Buff__bufInd > 0) && (Buff__bufInd < 11)
+                    && (memcmp(Buff__bufArr, "POST /frame", Buff__bufInd) == 0);
+            if (!partialFramePrefix || !client.connected()
+                    || ((millis() - lastClientByteAt) >= FRAME_STALL_TIMEOUT_MS)) {
+                break;
+            }
+            delay(1);
+            continue;
+        }
         // Read a character from 'client'
         int q = client.read();
+        lastClientByteAt = millis();
 
         // Save it in the buffer and increment its index
         Buff__bufArr[Buff__bufInd++] = (byte)q;
@@ -414,6 +701,10 @@ bool Srvr__loop() {
             }
         }
 
+        if ((Buff__bufInd == 11) && (memcmp(Buff__bufArr, "POST /frame", 11) == 0)) {
+            return Srvr__handleFrame(client);
+        }
+
         // If the buffer's length is larger, than 4 (length of command's name), then...
         if (Buff__bufInd > 4) {
             // It is probably POST request, no need to send the 'index' page
@@ -422,6 +713,9 @@ bool Srvr__loop() {
             // e-Paper driver initialization
             if (Buff__signature(Buff__bufInd - 4, "EPD")) {
                 Serial.print("\r\nEPD\r\n");
+                frameDisplayActive = false;
+                browserUploadActive = true;
+                browserUploadLastActivityAt = millis();
                 // Getting of e-Paper's type
                 EPD_dispIndex = (int)Buff__bufArr[Buff__bufInd - 1] - (int)'a';
                 if (EPD_dispIndex < 0) {
@@ -441,10 +735,13 @@ bool Srvr__loop() {
                 // Print log message: image loading
                 Serial.print("LOAD");
 
-                // Load data into the e-Paper
-                // if there is loading function for current channel (black or red)
-                if (EPD_dispLoad != 0) {
-                    EPD_dispLoad();
+                if (!frameDisplayActive) {
+                    // Load data into the e-Paper
+                    // if there is loading function for current channel (black or red)
+                    if (EPD_dispLoad != 0) {
+                        EPD_dispLoad();
+                    }
+                    Srvr__markBrowserActivity();
                 }
                 //client.print("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n");
                 break;
@@ -455,37 +752,43 @@ bool Srvr__loop() {
                 // Print log message: next data channel
                 Serial.print("NEXT");
 
-                // Instruction code for for writting data into
-                // e-Paper's memory
-                int code = EPD_dispMass[EPD_dispIndex].next;
-                if (EPD_dispIndex == 34) {
-                    if (flag == 0) {
-                        code = 0x26;
-                    } else {
-                        code = 0x13;
+                if (!frameDisplayActive) {
+                    // Instruction code for for writting data into
+                    // e-Paper's memory
+                    int code = EPD_dispMass[EPD_dispIndex].next;
+                    if (EPD_dispIndex == 34) {
+                        if (flag == 0) {
+                            code = 0x26;
+                        } else {
+                            code = 0x13;
+                        }
                     }
+
+                    // If the instruction code isn't '-1', then...
+                    if (code != -1) {
+                        // Print log message: instruction code
+                        Serial.printf(" %x", code);
+
+                        // Do the selection of the next data channel
+                        EPD_SendCommand(code);
+                        delay(2);
+                    }
+
+                    // Setup the function for loading choosen channel's data
+                    EPD_dispLoad = EPD_dispMass[EPD_dispIndex].chRd;
+                    Srvr__markBrowserActivity();
                 }
-
-                // If the instruction code isn't '-1', then...
-                if (code != -1) {
-                    // Print log message: instruction code
-                    Serial.printf(" %x", code);
-
-                    // Do the selection of the next data channel
-                    EPD_SendCommand(code);
-                    delay(2);
-                }
-
-                // Setup the function for loading choosen channel's data
-                EPD_dispLoad = EPD_dispMass[EPD_dispIndex].chRd;
                 //client.print("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n");
                 break;
             }
 
             // If the loading is complete, then...
             if (Buff__signature(Buff__bufInd - 4, "SHOW")) {
-                // Show results and Sleep
-                EPD_dispMass[EPD_dispIndex].show();
+                if (!frameDisplayActive) {
+                    // Show results and Sleep
+                    EPD_dispMass[EPD_dispIndex].show();
+                    browserUploadActive = false;
+                }
 
                 //Print log message: show
                 Serial.print("\r\nSHOW");

@@ -2,23 +2,28 @@
 import argparse
 import re
 import tempfile
-from typing import Literal
-from typing import Optional
+from typing import cast
 
 import pyperclip
 import requests
-from PIL import Image
-from PIL import ImageEnhance
-from PIL import ImageOps
+from PIL import Image, ImageEnhance, ImageOps
 
 BLACK = (0, 0, 0)
 RED = (255, 0, 0)
 WHITE = (255, 255, 255)
 
-type Color = tuple[Literal[255], Literal[255], Literal[255]]
+type Color = tuple[int, int, int]
+
+PIXEL_NIBBLES: dict[Color, int] = {
+    BLACK: 0,
+    WHITE: 3,
+    RED: 4,
+}
 
 
-def resize_image(image, width, height, fit=False):
+def resize_image(
+    image: Image.Image, width: int, height: int, fit: bool = False
+) -> Image.Image:
     im = image.copy()
     if fit:
         im = ImageOps.pad(im, (width, height), color=(255, 255, 255))
@@ -31,7 +36,7 @@ def convert_image(
     infile: str,
     max_width: int,
     max_height: int,
-    brightness: Optional[float] = None,
+    brightness: float | None = None,
     fit: bool = False,
     show: bool = False,
     rotate: int = 0,
@@ -54,11 +59,14 @@ def convert_image(
 
     if dither:
         im_quantized = im.quantize(
-            colors=3, method=2, palette=palimg, dither=Image.FLOYDSTEINBERG
+            colors=3,
+            method=2,
+            palette=palimg,
+            dither=Image.Dither.FLOYDSTEINBERG,
         )
     else:
         im_quantized = im.quantize(
-            colors=3, method=2, palette=palimg, dither=Image.NONE
+            colors=3, method=2, palette=palimg, dither=Image.Dither.NONE
         )
 
     im = im_quantized.convert("RGB")
@@ -68,15 +76,22 @@ def convert_image(
 
     contents = []
 
-    for y in range(0, im.size[1]):
-        for x in range(0, im.size[0]):
-            pixel = im.getpixel((x, y))
+    for y in range(im.size[1]):
+        for x in range(im.size[0]):
+            pixel = cast(Color, im.getpixel((x, y)))
             contents.append(pixel)
 
     pixel_pairs = []
     for pixel_counter in range(0, len(contents), 2):
         pixel_pairs.append((contents[pixel_counter], contents[pixel_counter + 1]))
     return pixel_pairs
+
+
+def encode_frame(pixel_pairs: list[tuple[Color, Color]]) -> bytes:
+    return bytes(
+        (PIXEL_NIBBLES[first] << 4) | PIXEL_NIBBLES[second]
+        for first, second in pixel_pairs
+    )
 
 
 def download_image(url: str) -> str:
@@ -91,12 +106,12 @@ def download_image(url: str) -> str:
 def send(
     ip: str,
     image_file: str,
-    brightness: Optional[float] = None,
+    brightness: float | None = None,
     fit: bool = False,
     rotate: int = 0,
     show: bool = False,
     dither: bool = False,
-):
+) -> None:
     pixel_pairs = convert_image(
         image_file,
         640,
@@ -107,44 +122,32 @@ def send(
         rotate=rotate,
         dither=dither,
     )
-    chunks = []
-    chunk = []
-    encodict = {
-        (WHITE, WHITE): "f",
-        (WHITE, RED): "n",
-        (WHITE, BLACK): "b",
-        (RED, WHITE): "h",
-        (RED, RED): "p",
-        (RED, BLACK): "d",
-        (BLACK, WHITE): "e",
-        (BLACK, RED): "m",
-        (BLACK, BLACK): "a",
-    }
-    for pair in pixel_pairs:
-        chunk.append(encodict[pair])
-        if len(chunk) == 1000:
-            chunks.append("".join(chunk))
-            chunk = []
-    else:
-        if chunk:
-            chunks.append("".join(chunk))
-
+    frame = encode_frame(pixel_pairs)
     print("Sending...")
-    requests.post(f"http://{ip}/EPDu_")
-    for counter, chunk in enumerate(chunks):
-        print(f"Sending chunk {counter}...")
-        if counter == len(chunks) - 1:
-            # No idea why this is needed at the end.
-            requests.post(f"http://{ip}/{chunk}ahdaLOAD_")
-        else:
-            requests.post(f"http://{ip}/{chunk}iodaLOAD_")
-    requests.post(f"http://{ip}/SHOW_")
+    response = requests.post(
+        f"http://{ip}/frame",
+        data=frame,
+        headers={
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(frame)),
+        },
+        allow_redirects=False,
+    )
+    if response.status_code != 200 or response.content != b"FRAME_OK":
+        raise RuntimeError(
+            f"Frame upload failed with HTTP {response.status_code}: "
+            f"{response.content!r}"
+        )
     print("Done.")
 
 
-def parse_arguments():
+def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Send an image to a specified IP address."
+        description=(
+            "Send an image to a specified IP address. The board must be flashed "
+            "with firmware supporting POST /frame before using this sender; older "
+            "firmware cannot handle this request."
+        )
     )
     parser.add_argument("ip", help="The IP address to send the image to")
     parser.add_argument("image", help="The path to the image file, or a URL")

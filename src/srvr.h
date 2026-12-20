@@ -37,16 +37,21 @@ bool isIndexPage = true; // true : GET  request, client needs 'index' page;
 /* WiFi recovery ---------------------------------------------------------------*/
 const unsigned long WIFI_RETRY_INTERVAL_MS = 30000UL;
 const unsigned long WIFI_RESTART_TIMEOUT_MS = 300000UL;
+const unsigned long WIFI_SIGNAL_LOG_INTERVAL_MS = 30000UL;
 const unsigned long WIFI_CONFIG_PORTAL_TIMEOUT_SECONDS = 120UL;
 
 bool wifiOutageActive = false;
 unsigned long wifiOutageStartedAt = 0;
 unsigned long wifiLastRetryAt = 0;
+unsigned long wifiLastSignalLogAt = 0;
 
 /* Server initialization -------------------------------------------------------*/
 void Srvr__setup() {
     // WiFiManager needs an initialised station to read stored credentials.
     WiFi.mode(WIFI_STA);
+    // The ESP32 core defaults to modem sleep; disable it before any station
+    // connection path so every association uses WIFI_PS_NONE.
+    WiFi.setSleep(false);
     bool hasSavedCredentials = wifiManager.getWiFiIsSaved();
 
     // The outage recovery uses ESP.restart(), which reports ESP_RST_SW. Skip the
@@ -110,6 +115,13 @@ void Wifi__loop() {
             myIP = WiFi.localIP();
             Serial.print("WiFi connection recovered, IP: ");
             Serial.println(myIP);
+        }
+        if ((now - wifiLastSignalLogAt) >= WIFI_SIGNAL_LOG_INTERVAL_MS) {
+            wifiLastSignalLogAt = now;
+            int rssi = WiFi.RSSI();
+            if (rssi != 0) {
+                Serial.printf("WiFi signal: %d dBm\n", rssi);
+            }
         }
         return;
     }

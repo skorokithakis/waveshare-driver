@@ -35,6 +35,9 @@ void setup()
 /* The main loop -------------------------------------------------------------*/
 void loop() 
 {
+    // The WiFi connection recovery
+    Wifi__loop();
+
     // The server state observation
     Srvr__loop();
 }

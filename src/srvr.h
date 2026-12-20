@@ -16,6 +16,7 @@
 //#include <ESP8266WiFi.h>// ESP8266 and WiFi classes
 #include <WiFi.h>
 #include <WiFiManager.h>
+#include <esp_system.h>
 
 #include "buff.h" // POST request data accumulator
 #include "epd.h"  // e-Paper driver
@@ -32,26 +33,107 @@ IPAddress myIP;        // IP address in your local wifi net
 /* The 'index' page flag ------------------------------------------------------*/
 bool isIndexPage = true; // true : GET  request, client needs 'index' page;
 // false: POST request, server sends empty page.
+
+/* WiFi recovery ---------------------------------------------------------------*/
+const unsigned long WIFI_RETRY_INTERVAL_MS = 30000UL;
+const unsigned long WIFI_RESTART_TIMEOUT_MS = 300000UL;
+const unsigned long WIFI_CONFIG_PORTAL_TIMEOUT_SECONDS = 120UL;
+
+bool wifiOutageActive = false;
+unsigned long wifiOutageStartedAt = 0;
+unsigned long wifiLastRetryAt = 0;
+
 /* Server initialization -------------------------------------------------------*/
 void Srvr__setup() {
-    bool res;
-    res = wifiManager.autoConnect("Waveshare");
-        if(!res) {
-        Serial.println("Failed to connect");
-        ESP.restart();
+    // WiFiManager needs an initialised station to read stored credentials.
+    WiFi.mode(WIFI_STA);
+    bool hasSavedCredentials = wifiManager.getWiFiIsSaved();
+
+    // The outage recovery uses ESP.restart(), which reports ESP_RST_SW. Skip the
+    // blocking setup portal on that path so recovery is not delayed, while cold
+    // boots and first-time provisioning still use autoConnect.
+    bool recoveryRestart = esp_reset_reason() == ESP_RST_SW;
+
+    if (recoveryRestart && hasSavedCredentials) {
+        Serial.println("Recovery restart, reconnecting to saved network");
+        WiFi.begin();
+    } else {
+        // Keep the setup portal reachable for changing credentials, but bound it
+        // (including web client timer resets) when credentials already exist so
+        // an outage boot cannot trap the device there indefinitely.
+        if (hasSavedCredentials) {
+            wifiManager.setConfigPortalTimeout(WIFI_CONFIG_PORTAL_TIMEOUT_SECONDS);
+            wifiManager.setWebPortalClientCheck(false);
+        }
+
+        bool connected = wifiManager.autoConnect("Waveshare");
+        if (!connected) {
+            if (!hasSavedCredentials) {
+                Serial.println("Failed to connect");
+                ESP.restart();
+            }
+            Serial.println("WiFi setup portal timed out, retrying saved network");
+            WiFi.mode(WIFI_STA);
+            WiFi.begin();
+        }
     }
+    WiFi.setAutoReconnect(false);
 
-    // Connection is complete
+    bool wifiConnected = WiFi.isConnected();
     Serial.println("");
-
-    Serial.println("WiFi connected");
+    if (wifiConnected) {
+        Serial.println("WiFi connected");
+    } else {
+        wifiOutageActive = true;
+        wifiOutageStartedAt = millis();
+        wifiLastRetryAt = wifiOutageStartedAt;
+    }
 
     // Start the server
     server.begin();
     Serial.println("Server started");
 
     // Show obtained IP address in local Wifi net
-    Serial.println(myIP = WiFi.localIP());
+    myIP = WiFi.localIP();
+    if (wifiConnected) {
+        Serial.println(myIP);
+    }
+}
+
+/* WiFi connection recovery ----------------------------------------------------*/
+void Wifi__loop() {
+    unsigned long now = millis();
+
+    if (WiFi.isConnected()) {
+        if (wifiOutageActive) {
+            wifiOutageActive = false;
+            myIP = WiFi.localIP();
+            Serial.print("WiFi connection recovered, IP: ");
+            Serial.println(myIP);
+        }
+        return;
+    }
+
+    if (!wifiOutageActive) {
+        wifiOutageActive = true;
+        wifiOutageStartedAt = now;
+        wifiLastRetryAt = now;
+        Serial.println("WiFi connection lost");
+        return;
+    }
+
+    // Unsigned subtraction keeps these comparisons correct when millis() wraps.
+    if ((now - wifiOutageStartedAt) >= WIFI_RESTART_TIMEOUT_MS) {
+        Serial.println("WiFi offline for five minutes, restarting");
+        Serial.flush();
+        ESP.restart();
+    }
+
+    if ((now - wifiLastRetryAt) >= WIFI_RETRY_INTERVAL_MS) {
+        wifiLastRetryAt = now;
+        Serial.println("Retrying WiFi connection");
+        WiFi.reconnect();
+    }
 }
 
 /* Sending a script to the client's browser ------------------------------------*/
